@@ -1,0 +1,906 @@
+ <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WorkflowRunner.js Demo</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Dependencies for the library -->
+    <script type="module">
+        // Import your library components here or assume they are available
+        // For this demo, we'll encapsulate the runner logic in the module below
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&display=swap');
+        .font-mono { font-family: 'Fira Code', monospace; }
+        .log-line:hover { background: rgba(255,255,255,0.05); }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-200 min-h-screen flex flex-col">
+
+    <!-- Header -->
+    <header class="border-b border-slate-800 bg-slate-900/50 p-4 flex justify-between items-center backdrop-blur-md sticky top-0 z-10">
+        <div class="flex items-center gap-3">
+            <div class="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center shadow-lg shadow-indigo-500/20">
+                <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            </div>
+            <h1 class="text-xl font-bold tracking-tight">WorkflowRunner<span class="text-indigo-400">.js</span></h1>
+        </div>
+        <div class="flex gap-4 items-center">
+            <span id="status-badge" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-400 border border-slate-700">Idle</span>
+            <button id="run-btn" class="bg-indigo-600 hover:bg-indigo-500 text-white px-6 py-2 rounded-md font-medium transition-all transform active:scale-95 shadow-lg shadow-indigo-600/20">
+                Run Workflow
+            </button>
+        </div>
+    </header>
+
+    <main class="flex-1 flex flex-col md:flex-row overflow-hidden">
+        
+        <!-- Left: Editor Pane -->
+        <div class="w-full md:w-1/2 border-r border-slate-800 flex flex-col bg-slate-900/30">
+            <div class="p-3 border-b border-slate-800 bg-slate-900/50 flex justify-between">
+                <span class="text-xs font-semibold uppercase tracking-widest text-slate-500">workflow.yml</span>
+            </div>
+            <textarea id="yaml-input" class="flex-1 bg-transparent p-6 font-mono text-sm outline-none resize-none text-indigo-100/80 leading-relaxed"></textarea>
+        </div>
+
+        <!-- Right: Execution Logs -->
+        <div class="w-full md:w-1/2 flex flex-col bg-black">
+            <div class="p-3 border-b border-slate-800 bg-slate-900/50 flex justify-between items-center">
+                <span class="text-xs font-semibold uppercase tracking-widest text-slate-500">Live Logs</span>
+                <button id="clear-btn" class="text-xs text-slate-500 hover:text-white transition-colors">Clear</button>
+            </div>
+            <div id="log-container" class="flex-1 overflow-y-auto p-4 font-mono text-xs space-y-1 scroll-smooth">
+                <div class="text-slate-600 italic">// Ready to execute...</div>
+            </div>
+        </div>
+    </main>
+
+    <script type="module">
+/**
+ * workflow-runner.js
+ * A portable GitHub Actions–compatible workflow runner for browser & Node.js.
+ */
+
+import { parseWorkflow, convertWorkflowTemplate } from "https://esm.sh/@actions/workflow-parser";
+import jsyaml from "https://esm.sh/js-yaml";
+
+// ---------------------------------------------------------------------------
+// Exit Codes (POSIX-standard where applicable)
+// ---------------------------------------------------------------------------
+export const ExitCode = Object.freeze({
+  Success:        0,
+  Failure:        1,
+  MisusedBuiltin: 2,
+  CannotExecute:  126,
+  NotFound:       127,
+  SignalBase:     128,
+  Cancelled:      130,  // 128 + SIGINT(2)
+  Skipped:        -1,   // synthetic
+});
+
+// ---------------------------------------------------------------------------
+// Tiny cross-platform EventEmitter (no Node built-ins)
+// ---------------------------------------------------------------------------
+class EventEmitter {
+  #listeners = new Map();
+
+  on(event, fn) {
+    if (!this.#listeners.has(event)) this.#listeners.set(event, []);
+    this.#listeners.get(event).push(fn);
+    return this;
+  }
+  off(event, fn) {
+    if (!this.#listeners.has(event)) return this;
+    this.#listeners.set(event, this.#listeners.get(event).filter(f => f !== fn));
+    return this;
+  }
+  once(event, fn) {
+    const w = (...a) => { fn(...a); this.off(event, w); };
+    return this.on(event, w);
+  }
+  emit(event, payload) {
+    (this.#listeners.get(event) ?? []).forEach(fn => fn(payload));
+    (this.#listeners.get("*")   ?? []).forEach(fn => fn(event, payload));
+    return this;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Custom error types
+// ---------------------------------------------------------------------------
+export class WorkflowError   extends Error { constructor(m) { super(m); this.name = "WorkflowError"; } }
+export class ExpressionError extends Error { constructor(m) { super(m); this.name = "ExpressionError"; } }
+export class StepError extends Error {
+  constructor(m, { stepName, jobId, exitCode = ExitCode.Failure } = {}) {
+    super(m); this.name = "StepError"; this.stepName = stepName; this.jobId = jobId; this.exitCode = exitCode;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GHExpressionEvaluator
+// ---------------------------------------------------------------------------
+export class GHExpressionEvaluator {
+  evaluate(expr, ctx = {}, customFn) {
+    if (expr === null || expr === undefined) return true;
+    const clean = String(expr).replace(/^\s*\$\{\{\s*/, "").replace(/\s*\}\}\s*$/, "").trim();
+    if (!clean) return true;
+    try { return this.#eval(clean, ctx, customFn); }
+    catch (e) { throw new ExpressionError(`Expression "${clean}": ${e.message}`); }
+  }
+
+  #tokenize(src) {
+    const tokens = []; let i = 0;
+    while (i < src.length) {
+      if (/\s/.test(src[i])) { i++; continue; }
+      if (src[i] === "'") {
+        let s = ""; i++;
+        while (i < src.length) {
+          if (src[i] === "'" && src[i+1] === "'") { s += "'"; i += 2; }
+          else if (src[i] === "'") { i++; break; }
+          else s += src[i++];
+        }
+        tokens.push({ type: "string", value: s }); continue;
+      }
+      if (/[0-9]/.test(src[i]) || (src[i] === "-" && /[0-9]/.test(src[i+1]))) {
+        let n = ""; if (src[i] === "-") n += src[i++];
+        while (i < src.length && /[0-9.]/.test(src[i])) n += src[i++];
+        tokens.push({ type: "number", value: Number(n) }); continue;
+      }
+      const two = src.slice(i, i + 2);
+      if (["==","!=","<=",">=","&&","||"].includes(two)) { tokens.push({ type: "op", value: two }); i += 2; continue; }
+      if (src[i] === "!") { tokens.push({ type: "bang",     value: "!" }); i++; continue; }
+      if (src[i] === ".") { tokens.push({ type: "dot",      value: "." }); i++; continue; }
+      if (src[i] === "(") { tokens.push({ type: "lparen",   value: "(" }); i++; continue; }
+      if (src[i] === ")") { tokens.push({ type: "rparen",   value: ")" }); i++; continue; }
+      if (src[i] === "[") { tokens.push({ type: "lbracket", value: "[" }); i++; continue; }
+      if (src[i] === "]") { tokens.push({ type: "rbracket", value: "]" }); i++; continue; }
+      if (src[i] === ",") { tokens.push({ type: "comma",    value: "," }); i++; continue; }
+      if ("<>".includes(src[i])) { tokens.push({ type: "op", value: src[i] }); i++; continue; }
+      if (/[a-zA-Z_$]/.test(src[i])) {
+        let id = "";
+        while (i < src.length && /[a-zA-Z0-9_$-]/.test(src[i])) id += src[i++];
+        if (id === "true")  { tokens.push({ type: "bool", value: true  }); continue; }
+        if (id === "false") { tokens.push({ type: "bool", value: false }); continue; }
+        if (id === "null")  { tokens.push({ type: "null", value: null  }); continue; }
+        tokens.push({ type: "ident", value: id }); continue;
+      }
+      i++;
+    }
+    tokens.push({ type: "eof" });
+    return tokens;
+  }
+
+  #eval(src, ctx, customFn) {
+    const tokens = this.#tokenize(src);
+    let pos = 0;
+    const peek    = () => tokens[pos];
+    const consume = () => tokens[pos++];
+    const expect  = t  => { if (peek().type !== t) throw new Error(`Expected ${t}, got ${peek().type}`); return consume(); };
+
+    let parseExpr;
+
+    const parsePrimary = () => {
+      const t = peek();
+      if (t.type === "lparen") { consume(); const v = parseExpr(); expect("rparen"); return v; }
+      if (t.type === "bang")   { consume(); return !parsePrimary(); }
+      if (t.type === "string" || t.type === "number" || t.type === "bool") { consume(); return t.value; }
+      if (t.type === "null")   { consume(); return null; }
+      if (t.type === "ident")  {
+        consume(); const parts = [t.value];
+        while (peek().type === "dot" || peek().type === "lbracket") {
+          if (peek().type === "dot") { consume(); parts.push(expect("ident").value); }
+          else { consume(); parts.push(consume().value); expect("rbracket"); }
+        }
+        if (peek().type === "lparen") {
+          consume(); const args = [];
+          while (peek().type !== "rparen" && peek().type !== "eof") {
+            args.push(parseExpr());
+            if (peek().type === "comma") consume();
+          }
+          expect("rparen");
+          return this.#callBuiltin(parts[0].toLowerCase(), args, ctx, customFn);
+        }
+        let cur = ctx;
+        for (const p of parts) {
+          if (cur == null) return "";
+          const key = String(p);
+          const lo  = key.toLowerCase();
+          // Check exact key first, then case-insensitive, then uppercase (env vars are often ALL_CAPS)
+          if (key in cur)       cur = cur[key];
+          else if (lo in cur)   cur = cur[lo];
+          else {
+            const upper = key.toUpperCase();
+            const found = Object.keys(cur).find(k => k === upper || k.toLowerCase() === lo);
+            cur = found ? cur[found] : undefined;
+          }
+        }
+        return cur === undefined ? "" : cur;
+      }
+      return "";
+    };
+
+    const parseComparison = () => {
+      let l = parsePrimary();
+      while (peek().type === "op" && ["==","!=","<",">","<=",">="].includes(peek().value)) {
+        const op = consume().value, r = parsePrimary();
+        const lv = typeof l === "string" ? l.toLowerCase() : l;
+        const rv = typeof r === "string" ? r.toLowerCase() : r;
+        switch (op) {
+          case "==": l = lv == rv; break; case "!=": l = lv != rv; break;
+          case "<":  l = lv <  rv; break; case ">":  l = lv >  rv; break;
+          case "<=": l = lv <= rv; break; case ">=": l = lv >= rv; break;
+        }
+      }
+      return l;
+    };
+
+    parseExpr = () => {
+      let l = parseComparison();
+      while (peek().type === "op" && (peek().value === "&&" || peek().value === "||")) {
+        const op = consume().value, r = parseComparison();
+        l = op === "&&" ? l && r : l || r;
+      }
+      return l;
+    };
+
+    return parseExpr();
+  }
+
+  #callBuiltin(name, args, ctx, customFn) {
+    switch (name) {
+      case "success":    return ctx.__jobStatus !== "failure" && ctx.__jobStatus !== "cancelled";
+      case "failure":    return ctx.__jobStatus === "failure";
+      case "always":     return true;
+      case "cancelled":  return ctx.__jobStatus === "cancelled";
+      case "contains":   return String(args[0] ?? "").toLowerCase().includes(String(args[1] ?? "").toLowerCase());
+      case "startswith": return String(args[0] ?? "").toLowerCase().startsWith(String(args[1] ?? "").toLowerCase());
+      case "endswith":   return String(args[0] ?? "").toLowerCase().endsWith(String(args[1] ?? "").toLowerCase());
+      case "format": {
+        let s = String(args[0] ?? "");
+        for (let i = 1; i < args.length; i++)
+          s = s.replace(new RegExp(`\\{${i - 1}\\}`, "g"), String(args[i] ?? ""));
+        return s;
+      }
+      case "tojson":   return JSON.stringify(args[0] ?? null, null, 2);
+      case "fromjson": try { return JSON.parse(String(args[0] ?? "null")); } catch { return null; }
+      case "join":     return (Array.isArray(args[0]) ? args[0] : [args[0]]).join(args[1] ?? ",");
+      case "toint":    return parseInt(args[0], 10) || 0;
+      case "tofloat":  return parseFloat(args[0]) || 0;
+      default:
+        if (customFn) return customFn(name, args, ctx);
+        throw new ExpressionError(`Unknown function: ${name}`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// YAML helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Extracts per-step metadata directly from raw YAML, indexed by job → step position.
+ * This is the single source of truth for step names and `uses` strings — the
+ * workflow-parser mangles both internally, so we never rely on the converted template
+ * for display names or action registry lookups.
+ *
+ * Shape: { [jobId]: Array<{ name, uses, id, run }> }
+ */
+function buildStepMetaLookup(yamlContent) {
+  const doc = jsyaml.load(yamlContent);
+  const lookup = {};
+  for (const [jobId, job] of Object.entries(doc?.jobs ?? {})) {
+    lookup[jobId] = (job?.steps ?? []).map(s => ({
+      name: s.name  ?? null,   // raw string — may contain ${{ }}
+      uses: s.uses  ?? null,   // "org/action@version" — exact registry key
+      id:   s.id    ?? null,
+      run:  s.run   ?? null,
+    }));
+  }
+  return lookup;
+}
+
+/** `with:` inputs indexed by job → (stepId or uses). */
+function buildWithLookup(yamlContent) {
+  const doc = jsyaml.load(yamlContent);
+  const lookup = {};
+  for (const [jobId, job] of Object.entries(doc?.jobs ?? {})) {
+    lookup[jobId] = (job?.steps ?? [])
+      .filter(s => s?.with)
+      .map(s => ({ uses: s.uses ?? null, id: s.id ?? null, with: s.with }));
+  }
+  return lookup;
+}
+
+function extractWithFromLookup(lookup, jobId, stepId, actionName) {
+  const steps = lookup[jobId] ?? [];
+  const match = steps.find(s => (stepId && s.id === stepId) || s.uses === actionName);
+  if (!match) return {};
+  return Object.fromEntries(
+    Object.entries(match.with).map(([k, v]) => [k, String(v ?? "")])
+  );
+}
+
+function extractTopLevelEnv(yamlContent) {
+  const doc = jsyaml.load(yamlContent);
+  return Object.fromEntries(
+    Object.entries(doc?.env ?? {}).map(([k, v]) => [k, String(v ?? "")])
+  );
+}
+
+function extractMatrixFromYaml(yamlContent) {
+  const doc = jsyaml.load(yamlContent);
+  const matrices = {};
+  for (const [jobId, job] of Object.entries(doc?.jobs ?? {})) {
+    const strategy = job?.strategy;
+    if (strategy?.matrix) {
+      matrices[jobId] = {
+        matrix:      strategy.matrix,
+        failFast:    strategy["fail-fast"] !== false,
+        maxParallel: strategy["max-parallel"] ?? Infinity,
+      };
+    }
+  }
+  return matrices;
+}
+
+function expandMatrix(matrixConfig) {
+  const raw      = { ...matrixConfig };
+  const includes = raw.include ?? [];
+  const excludes = raw.exclude ?? [];
+  delete raw.include; delete raw.exclude;
+
+  let combos = [{}];
+  for (const [key, values] of Object.entries(raw))
+    combos = combos.flatMap(c => values.map(v => ({ ...c, [key]: v })));
+
+  combos = combos.filter(c =>
+    !excludes.some(ex => Object.entries(ex).every(([k, v]) => c[k] === v))
+  );
+  for (const inc of includes) {
+    const hit = combos.find(c => Object.entries(inc).every(([k, v]) => !(k in c) || c[k] === v));
+    if (hit) Object.assign(hit, inc); else combos.push({ ...inc });
+  }
+  return combos;
+}
+
+// ---------------------------------------------------------------------------
+// Interpolate all ${{ }} occurrences in a string against a context.
+// ---------------------------------------------------------------------------
+function interpolateString(str, evaluator, ctx, customFn) {
+  return String(str).replace(/\$\{\{(.+?)\}\}/g, (match, expr) => {
+    try {
+      const result = evaluator.evaluate(`\${{ ${expr.trim()} }}`, ctx, customFn);
+      return result === null || result === undefined ? "" : String(result);
+    } catch {
+      return match; // leave unresolvable expressions as-is
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Result builders
+// ---------------------------------------------------------------------------
+function makeStepResult(name, { outcome = "success", exitCode = ExitCode.Success, outputs = {}, error = null } = {}) {
+  return Object.freeze({ name, outcome, exitCode, outputs, error, timestamp: Date.now() });
+}
+function makeJobResult(id, runsOn, { outcome = "success", exitCode = ExitCode.Success, steps = [], matrixValues = null } = {}) {
+  return Object.freeze({ id, runsOn, outcome, exitCode, steps, matrixValues, timestamp: Date.now() });
+}
+
+// ---------------------------------------------------------------------------
+// WorkflowRunner
+// ---------------------------------------------------------------------------
+export class WorkflowRunner extends EventEmitter {
+  /**
+   * @param {object} opts
+   * @param {(script: string, env: Record<string,string>, runsOn: string) => Promise<{exitCode:number, stdout:string[], stderr:string[]}>} opts.shell
+   * @param {(line: string, stream: "stdout"|"stderr", meta: object) => void} [opts.stdout]
+   * @param {(name: string, args: any[], ctx: object) => any} [opts.customExprFn]
+   * @param {number} [opts.concurrency]
+   */
+  constructor({ shell, stdout, customExprFn, concurrency = Infinity } = {}) {
+    super();
+    if (typeof shell !== "function") throw new WorkflowError("WorkflowRunner requires a `shell` async function");
+    this.#shell        = shell;
+    this.#stdout       = stdout ?? ((line, stream) => (stream === "stderr" ? console.error : console.log)(line));
+    this.#customExprFn = customExprFn ?? null;
+    this.#concurrency  = concurrency;
+    this.#evaluator    = new GHExpressionEvaluator();
+    this.#registry     = new Map();
+  }
+
+  #shell; #stdout; #customExprFn; #concurrency; #evaluator; #registry;
+
+  // Per-run state (reset each runWorkflow call)
+  #jobStatus = "success";
+  #cancelled = false;
+
+  // ---------------------------------------------------------------------------
+  // Public API
+  // ---------------------------------------------------------------------------
+
+  registerAction(name, fn) {
+    if (typeof fn !== "function") throw new WorkflowError(`registerAction: handler for "${name}" must be a function`);
+    this.#registry.set(name, fn);
+    return this;
+  }
+  unregisterAction(name) { this.#registry.delete(name); return this; }
+  cancel() { this.#cancelled = true; this.emit("workflow:cancelled", { timestamp: Date.now() }); }
+
+  async runWorkflow(yamlContent) {
+    this.#jobStatus = "success";
+    this.#cancelled = false;
+
+    const startedAt = Date.now();
+    this.emit("workflow:start", { yamlContent, timestamp: startedAt });
+
+    let template;
+    try {
+      const parsed = parseWorkflow(
+        { name: "wf.yml", content: yamlContent },
+        { info: () => {}, error: () => {}, verbose: () => {} }
+      );
+      template = await convertWorkflowTemplate(parsed.context, parsed.value);
+    } catch (e) {
+      throw new WorkflowError(`Failed to parse workflow YAML: ${e.message}`);
+    }
+
+    // Raw YAML lookups — these are the canonical source of names & action refs.
+    const stepMetaLookup = buildStepMetaLookup(yamlContent);
+    const withLookup     = buildWithLookup(yamlContent);
+    const topEnv         = extractTopLevelEnv(yamlContent);
+    const matrices       = extractMatrixFromYaml(yamlContent);
+
+    const jobMap   = new Map((template.jobs ?? []).map(j => [String(j.id), j]));
+    const jobOrder = this.#topoSort(template.jobs ?? []);
+
+    const allJobResults = [];
+    const completed     = new Set();
+    const failed        = new Set();
+    const pending       = [...jobOrder];
+    const running       = new Map();
+
+    const canRun             = job => this.#resolveNeeds(job).every(d => completed.has(d));
+    const shouldSkipNeeds    = job => this.#resolveNeeds(job).some(d => failed.has(d));
+
+    while (pending.length > 0 || running.size > 0) {
+      while (running.size < this.#concurrency && pending.length > 0) {
+        const idx = pending.findIndex(jid => canRun(jobMap.get(jid)));
+        if (idx === -1) break;
+        const [jid] = pending.splice(idx, 1);
+        const job   = jobMap.get(jid);
+
+        if (this.#cancelled) {
+          allJobResults.push(makeJobResult(jid, String(job["runs-on"] ?? ""), { outcome: "cancelled", exitCode: ExitCode.Cancelled }));
+          completed.add(jid); continue;
+        }
+        if (shouldSkipNeeds(job)) {
+          this.emit("job:skipped", { id: jid, reason: "needs dependency failed" });
+          allJobResults.push(makeJobResult(jid, String(job["runs-on"] ?? ""), { outcome: "skipped", exitCode: ExitCode.Skipped }));
+          completed.add(jid); continue;
+        }
+
+        const p = this.#runJob(job, stepMetaLookup, withLookup, topEnv, matrices[jid] ?? null)
+          .then(results => {
+            allJobResults.push(...results);
+            if (results.some(r => r.outcome === "failure")) { failed.add(jid); this.#jobStatus = "failure"; }
+            completed.add(jid); running.delete(jid);
+          })
+          .catch(err => {
+            failed.add(jid); completed.add(jid); running.delete(jid);
+            this.#jobStatus = "failure";
+            this.emit("job:error", { id: jid, error: err });
+          });
+
+        running.set(jid, p);
+      }
+
+      if (running.size > 0) {
+        await Promise.race(running.values());
+      } else if (pending.length > 0 && pending.every(jid => !canRun(jobMap.get(jid)))) {
+        throw new WorkflowError("Unresolvable job dependency graph (circular needs?)");
+      }
+    }
+
+    const duration = Date.now() - startedAt;
+    const result   = Object.freeze({
+      outcome:  this.#jobStatus,
+      exitCode: this.#jobStatus === "success" ? ExitCode.Success : ExitCode.Failure,
+      jobs:     allJobResults,
+      duration,
+    });
+    this.emit("workflow:complete", result);
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Private — Job execution
+  // ---------------------------------------------------------------------------
+
+  async #runJob(job, stepMetaLookup, withLookup, topEnv, matrixStrategy) {
+    if (!matrixStrategy) {
+      return [await this.#runJobInstance(job, stepMetaLookup, withLookup, topEnv, null)];
+    }
+
+    const combos  = expandMatrix(matrixStrategy.matrix);
+    const results = [];
+    const chunkSz = matrixStrategy.maxParallel === Infinity ? combos.length : matrixStrategy.maxParallel;
+
+    for (let i = 0; i < combos.length; i += chunkSz) {
+      const chunk = combos.slice(i, i + chunkSz);
+      const chunkResults = await Promise.all(
+        chunk.map(mv => this.#runJobInstance(job, stepMetaLookup, withLookup, topEnv, mv))
+      );
+      results.push(...chunkResults);
+      if (matrixStrategy.failFast && results.some(r => r.outcome === "failure")) break;
+    }
+    return results;
+  }
+
+  async #runJobInstance(job, stepMetaLookup, withLookup, topEnv, matrixValues) {
+    const jobId      = String(job.id);
+    const runsOn     = String(job["runs-on"] ?? "");
+    const displayId  = matrixValues ? `${jobId} (${JSON.stringify(matrixValues)})` : jobId;
+
+    // Build the base env for this job instance (matrix values injected as env vars too)
+    const matrixEnv = matrixValues
+      ? Object.fromEntries(Object.entries(matrixValues).map(([k, v]) => [k, String(v)]))
+      : {};
+    const jobEnvBase = { ...topEnv, ...this.#mapEnv(job.env), ...matrixEnv };
+
+    const jobStepsCtx = {};
+    let jobOutcome    = "success";
+    let jobExitCode   = ExitCode.Success;
+    let jobStatus     = "success";
+
+    this.emit("job:start", { id: jobId, runsOn, matrixValues, timestamp: Date.now() });
+    this.#stdout(`::group::Job: ${displayId} (runs-on: ${runsOn})`, "stdout", { jobId, type: "group" });
+
+    const stepResults = [];
+    const rawSteps    = stepMetaLookup[jobId] ?? [];   // from raw YAML — canonical
+    const parsedSteps = job.steps ?? [];
+
+    for (let i = 0; i < parsedSteps.length; i++) {
+      const step    = parsedSteps[i];
+      const rawMeta = rawSteps[i] ?? {};                // { name, uses, id, run }
+
+      if (this.#cancelled) {
+        stepResults.push(makeStepResult(rawMeta.name ?? "(unnamed)", { outcome: "cancelled", exitCode: ExitCode.Cancelled }));
+        break;
+      }
+
+      const stepEnv  = { ...jobEnvBase, ...this.#mapEnv(step.env) };
+      const exprCtx  = this.#buildExprContext(jobStepsCtx, stepEnv, matrixValues, jobStatus);
+
+      // Resolve the display name from the RAW YAML string — avoids parser mangling entirely.
+      // e.g. "Run tests on node ${{ matrix.node }}" → "Run tests on node 18"
+      const rawNameStr = rawMeta.name ?? rawMeta.uses ?? rawMeta.run ?? "(unnamed step)";
+      const stepName   = interpolateString(rawNameStr, this.#evaluator, exprCtx, this.#customExprFn);
+
+      // Evaluate `if:` condition
+      const ifExpr = this.#extractIfExpr(step.if);
+      if (ifExpr !== null) {
+        let allowed;
+        try {
+          allowed = this.#evaluator.evaluate(ifExpr, exprCtx, this.#customExprFn);
+        } catch (e) {
+          const r = makeStepResult(stepName, { outcome: "failure", exitCode: ExitCode.Failure, error: e });
+          stepResults.push(r);
+          this.emit("step:complete", { jobId, step: stepName, result: r, matrixValues });
+          jobOutcome = "failure"; jobExitCode = ExitCode.Failure; jobStatus = "failure";
+          continue;
+        }
+        if (!allowed) {
+          const r = makeStepResult(stepName, { outcome: "skipped", exitCode: ExitCode.Skipped });
+          stepResults.push(r);
+          this.emit("step:skipped", { jobId, step: stepName, result: r, matrixValues });
+          this.#stdout(`  skip: ${stepName}`, "stdout", { jobId, stepName, type: "skip" });
+          continue;
+        }
+      }
+
+      this.emit("step:start", { jobId, step: stepName, matrixValues, timestamp: Date.now() });
+      this.#stdout(`  run: ${stepName}`, "stdout", { jobId, stepName, type: "step-start" });
+
+      let result;
+      try {
+        // rawMeta.uses is the exact "org/action@version" string from YAML — no de-mangling needed.
+        result = rawMeta.uses
+          ? await this.#runActionStep(step, rawMeta, jobId, stepEnv, withLookup, exprCtx)
+          : await this.#runShellStep(step, rawMeta, stepEnv, runsOn, exprCtx);
+
+        // Use rawMeta.id (from raw YAML) — the parser may mangle step.id just like it does uses/name.
+        const stepId = rawMeta.id ?? step.id ?? null;
+        if (stepId) {
+          jobStepsCtx[stepId] = { outputs: result.outputs, outcome: result.outcome, conclusion: result.outcome };
+        }
+
+        if (result.exitCode !== ExitCode.Success && result.exitCode !== ExitCode.Skipped) {
+          jobOutcome = "failure"; jobExitCode = result.exitCode; jobStatus = "failure";
+        }
+
+      } catch (err) {
+        const exitCode = err instanceof StepError ? err.exitCode : ExitCode.Failure;
+        result = makeStepResult(stepName, { outcome: "failure", exitCode, outputs: {}, error: err });
+
+        if (step.id)
+          jobStepsCtx[step.id] = { outputs: {}, outcome: "failure", conclusion: "failure" };
+
+        this.emit("step:error", { jobId, step: stepName, error: err, matrixValues });
+        this.#stdout(`  error: ${stepName}: ${err.message}`, "stderr", { jobId, stepName, type: "error" });
+
+        if (!step["continue-on-error"]) {
+          jobOutcome = "failure"; jobExitCode = exitCode; jobStatus = "failure";
+        }
+      }
+
+      stepResults.push(result);
+      this.emit("step:complete", { jobId, step: stepName, result, matrixValues });
+    }
+
+    this.#stdout(`::endgroup::`, "stdout", { jobId, type: "endgroup" });
+    const jobResult = makeJobResult(jobId, runsOn, { outcome: jobOutcome, exitCode: jobExitCode, steps: stepResults, matrixValues });
+    this.emit("job:complete", { id: jobId, result: jobResult, matrixValues });
+    return jobResult;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Private — Step runners
+  // ---------------------------------------------------------------------------
+
+  async #runActionStep(step, rawMeta, jobId, env, withLookup, exprCtx) {
+    // rawMeta.uses is the exact key from YAML e.g. "actions/checkout@v4"
+    // The converted template mangles this — we never use step.uses for lookups.
+    const actionName = rawMeta.uses;
+    const actionFn   = this.#registry.get(actionName);
+
+    if (!actionFn) {
+      this.#stdout(`  warn: Action "${actionName}" not registered — skipping`, "stderr", { jobId, type: "warn" });
+      this.emit("action:not-found", { actionName, jobId });
+      return makeStepResult(rawMeta.name ?? actionName, { outcome: "skipped", exitCode: ExitCode.Skipped });
+    }
+
+    // Resolve `with:` inputs — interpolate any ${{ }} against current context.
+    const rawInputs = extractWithFromLookup(withLookup, jobId, step.id ?? null, actionName);
+    const inputs    = {};
+    for (const [k, v] of Object.entries(rawInputs)) {
+      inputs[k] = /\$\{\{/.test(v)
+        ? interpolateString(v, this.#evaluator, exprCtx, this.#customExprFn)
+        : v;
+    }
+
+    this.emit("action:start", { actionName, inputs, jobId });
+
+    let actionResult;
+    try {
+      actionResult = await actionFn(inputs, exprCtx);
+    } catch (err) {
+      throw new StepError(`Action "${actionName}" threw: ${err.message}`, {
+        stepName: rawMeta.name ?? actionName, jobId, exitCode: ExitCode.Failure,
+      });
+    }
+
+    const exitCode = actionResult.exitCode ?? (actionResult.outcome === "success" ? ExitCode.Success : ExitCode.Failure);
+    const outcome  = exitCode === ExitCode.Success ? "success" : "failure";
+    const result   = makeStepResult(rawMeta.name ?? actionName, { outcome, exitCode, outputs: actionResult.outputs ?? {} });
+
+    this.emit("action:complete", { actionName, result, jobId });
+    return result;
+  }
+
+  async #runShellStep(step, rawMeta, env, runsOn, exprCtx) {
+    // Pull the script from rawMeta.run (raw YAML string) — the parsed template's
+    // step.run may be an expression object or have ${{ }} re-encoded by the parser.
+    const raw    = rawMeta.run
+                 ?? (typeof step.run === "string" ? step.run
+                    : step.run?.value ?? step.run?.expr ?? String(step.run ?? ""));
+    const script = interpolateString(raw, this.#evaluator, exprCtx, this.#customExprFn);
+
+    let shellResult;
+    try {
+      shellResult = await this.#shell(script, env, runsOn);
+    } catch (err) {
+      throw new StepError(`Shell execution failed: ${err.message}`, {
+        stepName: step.name ?? "(run step)", exitCode: ExitCode.Failure,
+      });
+    }
+
+    const { exitCode = ExitCode.Success, stdout = [], stderr = [] } = shellResult;
+    for (const line of stdout) this.#stdout(line, "stdout", { type: "shell-output" });
+    for (const line of stderr) this.#stdout(line, "stderr", { type: "shell-stderr" });
+
+    if (exitCode !== ExitCode.Success)
+      throw new StepError(`Script exited with code ${exitCode}`, { stepName: "(run step)", exitCode });
+
+    return makeStepResult(step.name ?? "(run step)", { outcome: "success", exitCode, outputs: { stdout, stderr } });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Private — Helpers
+  // ---------------------------------------------------------------------------
+
+  #buildExprContext(stepsCtx, env, matrixValues, jobStatus) {
+    return {
+      env,
+      steps:       stepsCtx,
+      matrix:      matrixValues ?? {},
+      __jobStatus: jobStatus,
+      github:      { event_name: "push", ref: "refs/heads/main" },
+    };
+  }
+
+  #extractIfExpr(stepIf) {
+    if (stepIf === null || stepIf === undefined) return null;
+    if (typeof stepIf === "string") return stepIf;
+    if (typeof stepIf === "object") {
+      for (const k of ["expr", "value", "expression"])
+        if (typeof stepIf[k] === "string") return stepIf[k];
+    }
+    return String(stepIf);
+  }
+
+  #mapEnv(envObj) {
+    if (!envObj) return {};
+    if (Array.isArray(envObj?.map)) {
+      return envObj.map.reduce((acc, item) => {
+        if (item?.Key != null) acc[item.Key] = this.#unwrapVal(item.Value);
+        return acc;
+      }, {});
+    }
+    if (typeof envObj === "object")
+      return Object.fromEntries(Object.entries(envObj).map(([k, v]) => [k, String(v ?? "")]));
+    return {};
+  }
+
+  #unwrapVal(v) {
+    if (v === null || v === undefined) return "";
+    if (typeof v !== "object") return String(v);
+    for (const k of ["value", "expr", "Value", "literal"])
+      if (k in v && v[k] !== null && typeof v[k] !== "object") return String(v[k]);
+    return "";
+  }
+
+  #resolveNeeds(job) {
+    const n = job.needs ?? [];
+    return typeof n === "string" ? [n] : Array.isArray(n) ? n.map(String) : [];
+  }
+
+  #topoSort(jobs) {
+    const ids   = jobs.map(j => String(j.id));
+    const inDeg = new Map(ids.map(id => [id, 0]));
+    const adj   = new Map(ids.map(id => [id, []]));
+    for (const job of jobs) {
+      const jid = String(job.id);
+      for (const dep of this.#resolveNeeds(job)) {
+        if (!inDeg.has(dep)) throw new WorkflowError(`Job "${jid}" needs unknown job "${dep}"`);
+        inDeg.set(jid, inDeg.get(jid) + 1);
+        adj.get(dep).push(jid);
+      }
+    }
+    const queue  = ids.filter(id => inDeg.get(id) === 0);
+    const sorted = [];
+    while (queue.length) {
+      const cur = queue.shift();
+      sorted.push(cur);
+      for (const next of adj.get(cur)) {
+        inDeg.set(next, inDeg.get(next) - 1);
+        if (inDeg.get(next) === 0) queue.push(next);
+      }
+    }
+    if (sorted.length !== ids.length) throw new WorkflowError("Circular dependency in job needs");
+    return sorted;
+  }
+}
+        // --- LIBRARY CODE IMPORT (Mocking the imports for the demo) ---
+        // In a real app, you'd import { WorkflowRunner, ExitCode } from './workflow-runner.js';
+        // We'll use the code you provided in the previous turn.
+
+        // [PASTE YOUR WORKFLOWRUNNER CLASS AND HELPERS HERE]
+        // (Assuming the class is available in the scope)
+
+        const logContainer = document.getElementById('log-container');
+        const yamlInput = document.getElementById('yaml-input');
+        const runBtn = document.getElementById('run-btn');
+        const statusBadge = document.getElementById('status-badge');
+
+        // Set Default YAML
+yamlInput.value = `
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+     APP_NAME: my-app
+    steps:
+      - name: Initialize
+        run: echo "Initializing WorkflowRunner.js..."
+
+      - name: Check Environment
+        run: echo "Running in \${{ env.APP_NAME }} mode"
+
+      - name: Fetch Data
+        id: api
+        uses: actions/http-request@v1
+        with:
+          url: "https://api.github.com/zen"
+
+      - name: Process Result
+        run: |
+          echo "GitHub Zen: \${{ steps.api.outputs.data }}"
+`;
+
+        // UI Logger function
+        function appendLog(line, stream = 'stdout', meta = {}) {
+            const div = document.createElement('div');
+            div.className = `log-line py-0.5 border-l-2 pl-3 transition-colors ${
+                stream === 'stderr' ? 'border-red-500 bg-red-500/5 text-red-200' : 
+                meta.type === 'group' ? 'border-indigo-500 text-indigo-300 font-bold mt-4' : 
+                'border-transparent text-slate-400'
+            }`;
+            
+            const timestamp = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            div.innerHTML = `<span class="text-slate-600 mr-3 select-none">${timestamp}</span><span>${line}</span>`;
+            
+            logContainer.appendChild(div);
+            logContainer.scrollTop = logContainer.scrollHeight;
+        }
+
+      
+      async function mockShell(script, env, runsOn) {
+  if (runsOn === "unsupported-runner") {
+    return { exitCode: ExitCode.NotFound, stdout: [], stderr: [`Runner "${runsOn}" not available`] };
+  }
+  // Simulate echo
+  const lines = script.split("\n").flatMap(line => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("echo ")) return [trimmed.slice(5).replace(/^["']|["']$/g, "")];
+    return [];
+  });
+  return { exitCode: ExitCode.Success, stdout: lines, stderr: [] };
+}
+        // Initialize Runner
+        const runner = new WorkflowRunner({
+             shell:mockShell,
+            stdout: (line, stream, meta) => appendLog(line, stream, meta)
+        });
+
+        // Register the actions you built
+        runner.registerAction("actions/http-request@v1", async (inputs, ctx) => {
+          console.log(ctx)
+            appendLog(`  → Fetching ${inputs.url}...`, 'stdout');
+            const res = await fetch(inputs.url);
+            const data = res.ok ? await res.text() : 'Failed';
+            appendLog(data);
+            return { exitCode: res.ok ? 0 : 1, outputs: { data } };
+        });
+
+        // Wire up Run Button
+        runBtn.addEventListener('click', async () => {
+            logContainer.innerHTML = '';
+            runBtn.disabled = true;
+            runBtn.classList.add('opacity-50', 'cursor-not-allowed');
+            statusBadge.className = "px-3 py-1 rounded-full text-xs font-medium bg-amber-500/20 text-amber-400 border border-amber-500/50";
+            statusBadge.innerText = "Running...";
+
+            try {
+                const result = await runner.runWorkflow(yamlInput.value);
+              console.log(result)
+                statusBadge.innerText = result.outcome === 'success' ? "Success" : "Failed";
+                statusBadge.className = result.outcome === 'success' 
+                    ? "px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/20 text-emerald-400 border border-emerald-500/50"
+                    : "px-3 py-1 rounded-full text-xs font-medium bg-red-500/20 text-red-400 border border-red-500/50";
+            } catch (err) {
+                appendLog(`Fatal Error: ${err.message}`, 'stderr');
+            } finally {
+                runBtn.disabled = false;
+                runBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+            }
+        });
+
+        document.getElementById('clear-btn').addEventListener('click', () => {
+            logContainer.innerHTML = '<div class="text-slate-600 italic">// Console cleared.</div>';
+        });
+    </script>
+</body>
+</html>
