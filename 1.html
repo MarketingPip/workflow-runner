@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Task List</title>
+    <style>
+        .task-list {
+            list-style-type: none;
+            padding: 0;
+        }
+      
+      
+      .task-list > li.task > ul > li,
+      .task-list > ul > li,
+      .task-list > ul > li > ul > li {
+          list-style-type: none;
+          padding: 0;
+      }
+      
+      
+            .task-list >  ul  {
+          list-style-type: none;
+          padding: 0;
+      }
+      
+      
+      .task-list > li.task > ul > li:before,
+      .task-list > ul > li.task > ul > li:before{
+        margin-right: 5px;
+        content: '\21FF '; /* Checkmark */
+      }
+      
+      
+       .task-list > li.task.completed > ul > li:before,
+       .task-list > ul > li.task.completed > ul > li::before{
+    
+       
+       color:green;
+      }
+      
+      
+      .task-list > li.task.failed > ul > li::before,
+      .task-list > ul > li.task.failed > ul > li::before{
+       color:red; 
+      }
+        .task-list > .task,
+      .task-list > .task{
+            /* margin-bottom: 5px; */ 
+        }
+      
+      
+              .task-list > .task::before,
+      .task-list > ul >  .task::before {
+      
+          margin-right: 5px;
+        }
+        .task-list > .task.completed::before,
+      .task-list > ul >  .task.completed::before {
+            content: '\2714'; /* Checkmark */
+            color: green;
+            
+        }
+        .task-list > .task.failed::before,
+        .task-list > ul >  .task.failed::before{
+            content: '\2716'; /* Cross mark */
+            color: red;
+        }
+
+      
+          .task-list > .task.retry::before,
+        .task-list > ul >  .task.retry::before{
+            content: '\21BA'; /* Cross mark */
+            color: blue;  
+        }       
+         .task-list > .task.skipped::before,
+       .task-list > ul >  .task.skipped::before{
+            content: '\26AA'; /* Cross mark */
+            color: grey;
+        }
+        .task-list > .task > .spinner,
+       .task-list > ul >  .task > .spinner {
+            display: inline-block;
+            width: 10px;
+            height:  10px;
+            margin-right: 0.4rem;
+            border: 3px solid #f3f3f3;
+            border-radius: 50%;
+            border-top: 3px solid #3498db;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+      
+      .task-list > ul > .task-title {
+        margin: unset;
+      }
+    </style>
+</head>
+<body>
+    <ul id="task-list" class="task-list"></ul>
+
+    <script type="module">
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+ 
+/**
+ * Custom error class for handling multiple errors.
+ * @extends {Error}
+ */
+class ArrayError extends Error {
+  /**
+   * Creates an instance of ArrayError.
+   * @param {Error[]} errors - An array of error objects.
+   */
+  constructor(errors) {
+    super('One or more errors occurred.');
+    this.errors = errors;
+    this.errorsJSON = this.toJSON();
+  }
+
+  /**
+   * Converts the errors to a JSON-serializable format.
+   * @returns {Object[]} An array of error objects in JSON format.
+   */
+  toJSON() {
+    return this.errors.map(error => ({
+      name: error?.name,
+      message: error?.message?.replace('Error:', '').trim(),
+      stack: error?.stack,
+    }));
+  }
+}
+
+/**
+ * Represents a task with a title and a function to execute.
+ */
+class Task {
+  /**
+   * Creates an instance of Task.
+   * @param {string} title - The title of the task.
+   * @param {Function} task - The function to execute for the task.
+   * @param {boolean} [appendOutput=true] - Whether to append output to the task element.
+   */
+  constructor(title, task, appendOutput =true, retries = 0, timeOut = null) {
+    this.title = title;
+    this.task = task;
+    this.appendOutput = appendOutput;
+    this.retries = retries;
+    this.retried = false;
+    this.timeOut = timeOut
+    this.lastOutput = null;
+    this.steps = [];
+  }
+
+  /**
+   * Sets the output of the last executed task.
+   * @param {*} output - The output of the last task.
+   */
+  setOutput(output) {
+    this.lastOutput = output;
+  }
+
+  /**
+   * Sets the steps for the task.
+   * @param {Array} steps - An array of steps.
+   */
+  setSteps(steps) {
+    this.steps = steps;
+  }
+
+  /**
+   * Checks if a value is a Promise.
+   * @param {*} value - The value to check.
+   * @returns {boolean} True if the value is a Promise, otherwise false.
+   */
+  isPromise(value) {
+    return value && typeof value.then === 'function' && typeof value.catch === 'function';
+  }
+
+  
+  isFunctionOrAsync(func) {
+    if (typeof func !== 'function') {
+        return false;
+    }
+    return func.constructor.name === 'Function' || func.constructor.name === 'AsyncFunction';
+}
+  
+  isHTMLElementFromSelector(selector) {
+    const element = document.querySelector(selector);
+    return element instanceof HTMLElement;
+}
+  
+  async  executeTaskWithTimeout(task, isPromise, timeoutDuration) {
+  const timeoutPromise = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('Task timed out')), timeoutDuration)
+  );
+
+  let result;
+  if (isPromise) {
+    result = await Promise.race([task, timeoutPromise]);
+  } else {
+    result = await Promise.race([Promise.resolve(task), timeoutPromise]);
+  }
+
+  return result;
+}
+  /**
+   * Runs the task and handles the output and errors.
+   * @param {number} taskIndex - The index of the task in the task list.
+   * @param {HTMLElement} taskList - The task list element.
+   * @param {boolean} outputAllTasks - Whether to output all tasks.
+   * @param {boolean} outputError - Whether to output errors.
+   * @returns {Promise<*>} The result of the task execution.
+   */
+  async run(taskIndex = null, taskList =null) {
+let taskElement;
+    let status; 
+    let customRender = false
+    let isHTML = false
+    
+ 
+    if(this.isFunctionOrAsync(taskList)){
+      
+      customRender = true
+    }
+    
+    if(taskList && this.isHTMLElementFromSelector(`[data-task-number="${taskIndex}"]`) && !customRender){
+      console.log(taskList)
+        taskElement = taskList.querySelector(`[data-task-number="${taskIndex}"]`);
+      status = taskElement.querySelector('.spinner-element');
+       if(!this.retried){
+      status.classList.add('spinner');
+       }else{
+       status.classList.remove('spinner');
+      taskElement.classList.add('retry'); 
+       }
+      isHTML = true
+    } 
+ 
+ 
+    ////
+    try {
+      let task;
+      if (this.lastOutput) {
+        task = this.task(this.lastOutput, ...this.steps);
+      } else {
+        task = this.task(null, ...this.steps);
+      }
+
+      const isPromise = this.isPromise(task);
+      let result;
+      
+      if(!this.timeOut){
+         if (isPromise) {
+        
+        result = await task;
+      } else {
+        result = task;
+      }
+      }
+      
+      if(this.timeOut){
+       result = await this.executeTaskWithTimeout(task, isPromise, this.timeOut)
+        console.log(result)
+      }
+console.log(customRender,isHTML)
+     if(!customRender  && isHTML){
+     
+
+   
+     if(result && this.appendOutput){
+        const ul = document.createElement('ul');
+        const li = document.createElement('li');
+        li.textContent = JSON.stringify(result);
+        ul.appendChild(li);
+        taskElement.appendChild(ul);
+      }
+
+      status.classList.remove('spinner');  
+      taskElement.classList.remove('retry'); 
+      taskElement.classList.add('completed');
+     }
+      
+   
+      return {result, customRender}
+    } catch (error) {
+      
+      if(this.retries != 0){
+         this.retried = true
+        this.retries -= 1
+await this.run(taskIndex, taskList)
+        return; 
+      }
+     
+       if(!customRender && isHTML){
+      status.classList.remove('spinner');
+      taskElement.classList.add('failed');
+       if(this.retried){
+   
+      taskElement.classList.remove('retry');
+    }   
+     if (error &&  this.appendOutput) {
+        const ul = document.createElement('ul');
+        const li = document.createElement('li');
+        li.textContent = error.message || error;
+        ul.appendChild(li);
+        taskElement.appendChild(ul);
+      }
+      }
+      
+
+      
+      throw error;
+    }
+  }
+}
+
+/**
+ * Represents a list of tasks to be executed sequentially.
+ */
+class TaskList {
+  /**
+   * Creates an instance of TaskList.
+   * @param {Task[]} tasks - An array of Task objects.
+   */
+  constructor(tasks) {
+    this.tasks = tasks;
+    this.taskRunning = 0;
+    this.errors = [];
+  }
+
+  /**
+   * Runs the task list and handles the output and errors.
+   * @param {HTMLElement} output - The output element.
+   * @param {boolean} [throwErrorsOnFinish=false] - Whether to throw errors after all tasks have finished.
+   * @param {boolean} [outputAllTasks=true] - Whether to output all tasks.
+   * @param {boolean} [outputErrors=true] - Whether to output errors.
+   * @returns {Promise<void>}
+   */
+  async run(output, onErrorRender=false,  throwErrorsOnFinish = false) { 
+    let taskOutput;
+    const steps = [];
+    let startTime;
+    let endTime;
+    let result;
+    let taskRetries;
+    for (const [index, task] of this.tasks.entries()) {
+      try {
+        taskRetries = task?.retries
+        startTime = performance.now()
+        if (taskOutput !== undefined) {
+          task.setOutput(taskOutput);
+          steps.push(taskOutput);
+        } else if (index === 0) {
+          task.setOutput(null);
+          steps.push(null);
+        }
+////
+        task.setSteps(steps);
+        result = await task.run(index, output);
+        taskOutput = result?.result
+        endTime = performance.now()
+        if(result?.customRender){
+          output({task:this.taskRunning, output:result?.result, title:task.title, tasks:this.tasks.length -1, error:false, timeTaken:endTime -startTime})
+        }
+        
+      } catch (error) {
+ 
+        endTime = performance.now()
+        this.errors.push(error) 
+        if (throwErrorsOnFinish) {
+           
+     
+             
+           if (this.taskRunning  === this.tasks.length -1 || this.taskRunning === 0  && this.taskRunning === this.tasks.length) {  
+            if(!onErrorRender){
+               throw new ArrayError(this.errors);
+            }else{
+                   
+              await onErrorRender({task:this.taskRunning, output:this.errors, title:task.title, tasks:this.tasks.length -1, error:true, timeTaken:endTime -startTime})
+               throw new ArrayError(this.errors);
+            }
+           }
+           
+        } else {
+          if(!onErrorRender){
+          this.skipRemainingTasks(index, output);
+           } else{
+              
+          await onErrorRender({task:this.taskRunning, output:error?.message || error, title:task.title, tasks:this.tasks.length -1, error:true})
+            
+           }
+         throw new ArrayError(this.errors);
+        }
+      } finally {
+        this.taskRunning++;
+      }
+    }
+  }
+
+  /**
+   * Skips the remaining tasks if an error occurs.
+   * @param {number} failedIndex - The index of the failed task.
+   * @param {HTMLElement} output - The output element.
+   */
+  skipRemainingTasks(failedIndex, output) {
+    this.tasks.slice(failedIndex + 1).forEach((task, index) => {
+      const taskElement = output.querySelector(`[data-task-number="${failedIndex + 1 + index}"]`);
+      if (taskElement) taskElement.classList.add('skipped');
+    });
+  }
+ 
+}
+ 
+/**
+ * Creates a task list element in the DOM.
+ * @param {Task[]} tasks - An array of Task objects.
+ */
+ 
+function createTaskList(tasks, title =false) {
+  const taskListElement = document.getElementById('task-list');
+  taskListElement.innerHTML = ""
+  tasks.forEach((task, index) => {
+   
+    const listItem = document.createElement('li');
+    listItem.setAttribute("data-task-number", index);
+    listItem.classList.add('task');
+    const spinner = document.createElement("span");
+    spinner.classList.add('spinner-element');
+    listItem.appendChild(spinner);
+    const titleElement = document.createElement("span");
+    titleElement.textContent = task.title;
+    listItem.appendChild(titleElement);
+     if(title){
+       const list = document.createElement("ul")
+       if(index === 0){
+       const titleElem = document.createElement("div")
+       titleElem.classList.add('task-title')
+       titleElem.innerHTML = title
+        list.append(titleElem)
+       }
+       list.append(listItem)
+       taskListElement.appendChild(list);
+    }else{
+       taskListElement.appendChild(listItem); 
+    }
+   
+  });
+}
+
+function fiftyFifty() {
+  return Math.random() >= 0.1;
+}
+
+// Example usage
+let tasks = new TaskList([
+  new Task('Checking git status', async () => {
+    console.log("booms")
+    await delay(2000)
+    if(fiftyFifty()){ 
+    throw new Error('Status check failed');
+    }
+      
+  }, false, 3, 5000),   
+  new Task('Checking remote history', async () => {
+    const remoteHistory = '0'; // replace with actual logic
+    await delay(3000);
+    if (remoteHistory !== '0') {
+      throw new Error('Remote history differs. Please pull changes.');
+    }
+    return ['hello', 'world'];
+  }),
+  new Task('Install npm dependencies', async (test) => {
+    await delay(3000); // Simulate delay for installing dependencies
+    console.log(test);
+    return 'foo bar';
+  }),
+  new Task('Run tests', async (pipedArgs) => {
+    const testResult = 'success'; // replace with actual logic
+    await delay(3000); // Simulate delay for running tests
+    if (testResult !== 'success') {
+      throw new Error('Tests failed.');
+    }
+  }),
+  new Task('Publish package', (pipedArgs, ...steps) => {
+    console.log(`${steps[1]} accessed from first step`);
+    console.log(`${pipedArgs} was empty since nothing returned in last function.`);
+    throw new Error('Publishing failed.');
+  }, true)
+]);
+
+createTaskList(tasks.tasks);
+await tasks.run(document.querySelector('.task-list'), false, true).catch(err => {
+  console.log(err);
+});
+
+      
+      
+// Example usage
+tasks = new TaskList([
+  new Task('Checking git status', async () => {
+    throw new Error('Status check failed');
+  }),
+  new Task('Checking remote history', async () => {
+    const remoteHistory = '0'; // replace with actual logic
+    await delay(3000);
+    if (remoteHistory !== '0') {
+      throw new Error('Remote history differs. Please pull changes.');
+    }
+    return ['hello', 'world'];
+  }, false),
+  new Task('Install npm dependencies', async (test) => {
+    await delay(3000); // Simulate delay for installing dependencies
+    console.log(test);
+    return 'foo bar';
+  }),
+  new Task('Run tests', async (pipedArgs) => {
+    const testResult = 'success'; // replace with actual logic
+    await delay(3000); // Simulate delay for running tests
+    if (testResult !== 'success') {
+      throw new Error('Tests failed.');
+    }
+  }),
+  new Task('Publish package', (pipedArgs, ...steps) => {
+    console.log(`${steps[1]} accessed from first step`);
+    console.log(`${pipedArgs} was empty since nothing returned in last function.`);
+    throw new Error('Publishing failed.');
+  })
+]);
+
+function taskSuccess(taskResults){
+  console.log(taskResults)
+}
+      
+function taskFailed(taskResults){
+  console.log(taskResults)
+}        
+ 
+await tasks.run( taskSuccess, null, true).catch(err => {
+console.log("finished task list 2", err)
+ 
+});
+   await delay(1000)    
+   
+      const t =  new TaskList([  new Task('Publish package', async (pipedArgs, ...steps) => {
+         await delay(1000)
+    throw new Error('This will fail.');
+  }),
+                                new Task('Publish package', async (pipedArgs, ...steps) => {
+         await delay(1000)
+    throw new Error('This will fail too.');
+  })])
+//createTaskList(t.tasks, "Second Task List");
+await t.run(null, null,true ).catch(err => {
+ console.log("finished task list three", err)
+}); 
+  ////        
+    </script>
+</body>
+</html> 
+ 
