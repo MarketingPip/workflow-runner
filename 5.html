@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Advanced GitHub Workflow Engine</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        import memfs from 'https://esm.sh/memfs';
+        import { parseWorkflow, convertWorkflowTemplate } from 'https://esm.sh/@actions/workflow-parser';
+        import { Parser, Lexer, Evaluator, data } from 'https://esm.sh/@actions/expressions';
+        import { parseCronExpression } from 'https://esm.sh/cron-schedule';
+        import { TimerBasedCronScheduler as scheduler } from 'https://esm.sh/cron-schedule/schedulers/timer-based.js';
+        
+        const { fs, vol } = memfs;
+
+        // =====================================================================
+        // CORE ENGINE (Extractable for Node.js)
+        // =====================================================================
+
+        // Helper to convert JS objects to @actions/expressions data.Dictionary
+     function toExpressionData(obj) {
+    if (obj === null || obj === undefined) return new data.Null();
+    if (typeof obj === 'string') return new data.String(obj);
+    if (typeof obj === 'number') return new data.Number(obj);
+    if (typeof obj === 'boolean') return new data.Boolean(obj);
+    if (Array.isArray(obj)) return new data.Array(obj.map(toExpressionData));
+    if (typeof obj === 'object') {
+        const pairs = Object.entries(obj).map(([k, v]) => ({ 
+            key: k, // Evaluator lookup is handled by the Dictionary class
+            value: toExpressionData(v) 
+        }));
+        return new data.Dictionary(pairs);
+    }
+    return new data.Null();
+}
+
+        class AdvancedWorkflowRunner {
+            constructor(options) {
+                this.fs = options.fs;
+                this.shell = options.shell;
+                this.log = options.log || console.log;
+                this.workflows =[];
+                this.activeIntervals =[];
+                this.runningGroups = new Map(); // For concurrency groups
+            }
+
+            async loadWorkflows(dirPath = '/.github/workflows') {
+                try {
+                    const files = this.fs.readdirSync(dirPath);
+                    for (const file of files) {
+                        if (!file.endsWith('.yaml') && !file.endsWith('.yml')) continue;
+                        
+                        const content = this.fs.readFileSync(`${dirPath}/${file}`, 'utf8');
+                        const trace = {
+                            info: msg => {}, // Mute parser info
+                            error: msg => this.log(`[Parser Error] ${file}: ${msg}`, 'error')
+                        };
+
+                        const result = parseWorkflow({ name: file, content }, trace);
+                        if (result?.context?.errors?.length > 0) {
+                            this.log(`❌ Validation failed for ${file}`, 'error');
+                            result.context.errors.forEach(e => this.log(`  - ${e.message}`, 'error'));
+                            continue;
+                        }
+
+                        const template = await convertWorkflowTemplate(result.context, result.value);
+                        this.workflows.push({ name: file, template });
+                        this.log(`📦 Loaded workflow: ${file}`, 'success');
+                    }
+                } catch (err) {
+                    this.log(`Failed to load workflows: ${err.message}`, 'error');
+                }
+            }
+
+            // Evaluate ${{ ... }} expressions or raw conditionals
+evaluateExpression(expr, contextData, isCondition = false) {
+    let raw = (typeof expr === 'string' ? expr : expr?.expr) || "";
+    if (!raw) return isCondition ? true : '';
+
+    try {
+        let expressionToParse = raw;
+
+        // Flatten newlines for the Lexer
+        if (raw.includes('\n') && raw.trim().startsWith('format(')) {
+            expressionToParse = raw.replace(/\n/g, ' ');
+        } else if (raw.includes('${{')) {
+            expressionToParse = raw.replace(/\$\{\{(.*?)\}\}/g, '$1').trim();
+        }
+
+        // 1. Lex
+        const lexer = new Lexer(expressionToParse);
+        const lr = lexer.lex();
+        
+        // 2. Parse (Try passing ONLY the tokens)
+        // Many ESM versions of this lib only take tokens here
+        const parser = new Parser(lr.tokens); 
+        const parsedExpr = parser.parse();
+        
+        // 3. Evaluate
+        const dict = toExpressionData(contextData);
+        const evaluator = new Evaluator(parsedExpr, dict);
+        const result = evaluator.evaluate();
+
+        return isCondition ? result.coerceBoolean() : result.coerceString();
+    } catch (e) {
+        // If it's a multiline format call and the engine fails, 
+        // let's do a "Dirty Regex" replacement so you at least get your strings.
+        if (raw.trim().startsWith('format(')) {
+            return this.manualFormatEvaluation(raw, contextData);
+        }
+        return raw;
+    }
+}
+
+// A backup helper to ensure you NEVER see "format(...)" again
+manualFormatEvaluation(raw, contextData) {
+    try {
+        // Extract the template string: format('template', arg1, arg2)
+        const parts = raw.match(/format\(\s*'(.*?)'\s*,\s*(.*)\s*\)/s);
+        if (!parts) return raw;
+
+        let template = parts[1];
+        const argsStr = parts[2];
+
+        // Split args (simple comma split, might need more for complex objects)
+        const args = argsStr.split(',').map(a => a.trim());
+
+        args.forEach((arg, i) => {
+            // Resolve the arg (e.g., "env.GLOBAL_VAR") against contextData
+            const value = arg.split('.').reduce((o, key) => o?.[key], contextData) || "";
+            template = template.replace(`{${i}}`, value);
+        });
+
+        return template;
+    } catch (e) {
+        return raw;
+    }
+}
+          
+          
+            getCommand(input){
+             const lexer = new Lexer(input.trim());
+                        const lr = lexer.lex();
+                  return lr.tokens[0].lexeme
+           }
+
+            async triggerEvent(eventName, eventPayload) {
+                this.log(`\n🔔 Triggered Event: '${eventName}'`, 'info');
+                
+                // Construct base context injected into expressions
+                const baseContext = {
+                    github: { event_name: eventName, event: eventPayload, sha: 'mock-sha-12345' },
+                    env: {},
+                    secrets: { GITHUB_TOKEN: 'mock-token' }
+                };
+
+                for (const wf of this.workflows) {
+                    const eventConfig = wf.template.events?.[eventName];
+                    if (!eventConfig && !wf.template.events?.on?.includes?.(eventName)) {
+                        continue;
+                    }
+
+                    // Check path filters for push
+                    if (eventName === 'push' && eventConfig.paths) {
+                        const changedFiles = eventPayload.commits?.flatMap(c => [...c.added, ...c.modified]) ||[];
+                        const match = eventConfig.paths.some(pattern => {
+                            const regex = new RegExp(`^${pattern.replace(/\*/g, '.*')}$`);
+                            return changedFiles.some(file => regex.test(file));
+                        });
+                        if (!match) {
+                            this.log(`⏭️ [${wf.name}] Skipped: No paths matched.`, 'dim');
+                            continue;
+                        }
+                    }
+
+                    this.log(`🚀 [${wf.name}] Starting workflow run...`, 'success');
+                    await this.executeWorkflow(wf, baseContext);
+                }
+            }
+
+            async executeWorkflow(workflow, baseContext) {
+                // Workflow-level env vars
+                const wfEnv = workflow.template.env || {};
+                const runContext = { ...baseContext, env: { ...baseContext.env, ...wfEnv } };
+                
+                const jobs = workflow.template.jobs ||[];
+                const jobResults = new Map(); // Store job outcomes
+                const jobPromises = new Map(); // For async execution DAG
+
+                const executeJob = async (job) => {
+                    // Wait for dependencies (DAG evaluation)
+                    if (job.needs && job.needs.length > 0) {
+                        this.log(`⏳ Job '${job.id}' waiting on dependencies: ${job.needs.join(', ')}`, 'dim');
+                        await Promise.all(job.needs.map(n => jobPromises.get(n)));
+                        
+                        // Check if dependencies were successful
+                        const failedDeps = job.needs.some(n => jobResults.get(n)?.status === 'failure');
+                        if (failedDeps) {
+                            this.log(`⏭️ Job '${job.id}' skipped due to failed dependencies.`, 'warning');
+                            jobResults.set(job.id, { status: 'skipped' });
+                            return;
+                        }
+                    }
+
+                    this.log(`\n▶️ Job '${job.id}' started.`, 'info');
+                    
+                    // Job Context
+                    const jobContext = {
+                        ...runContext,
+                        env: { ...runContext.env, ...(job.env || {}) },
+                        steps: {}
+                    };
+
+                    // Check Job IF condition
+                    if (job.if) {
+                        const condition = this.evaluateExpression(job.if, jobContext, true);
+                        if (condition === 'false' || condition === false) {
+                            this.log(`⏭️ Job '${job.id}' skipped (condition evaluated to false)`, 'dim');
+                            jobResults.set(job.id, { status: 'skipped' });
+                            return;
+                        }
+                    }
+
+                    let jobFailed = false;
+
+                    for (let i = 0; i < job.steps.length; i++) {
+                        const step = job.steps[i];
+                        const stepId = step.id || `step_${i}`;
+                        const stepName = step.name || `Run ${step.run ? step.run.split('\n')[0] : 'Action'}`;
+                        
+                        // Step context
+                        const stepContext = { ...jobContext, env: { ...jobContext.env, ...(step.env || {}) } };
+                        
+                        // Step IF condition
+                        if (step.if) {
+                            const condition = this.evaluateExpression(step.if, stepContext, true);
+                            if (condition === 'false' || condition === false) {
+                                this.log(`  ⏭️ Step '${stepName}' skipped.`, 'dim');
+                                jobContext.steps[stepId] = { outcome: 'skipped', conclusion: 'skipped' };
+                                continue;
+                            }
+                        }
+
+                        this.log(`  ⚙️ Step: ${stepName}`, 'cmd');
+
+                        try {
+                            if (step.run) {
+                                // Interpolate the script
+                                const script = this.evaluateExpression(step.run, stepContext);
+                                 
+                                // Run it in our custom shell
+                                const shellOutput = await this.shell(script, stepContext, this.fs);
+                                this.log(`    stdout: ${shellOutput}`, 'dim');
+                            } else if (step.uses) {
+                                this.log(`    (Action execution mocked: ${step.uses})`, 'dim');
+                            }
+
+                            jobContext.steps[stepId] = { outcome: 'success', conclusion: 'success' };
+                        } catch (err) {
+                            this.log(`    ❌ Failed: ${err.message}`, 'error');
+                            jobContext.steps[stepId] = { outcome: 'failure', conclusion: 'failure' };
+                            
+                            // Check continue-on-error (can be expression)
+                            const continueOnError = this.evaluateExpression(step['continue-on-error'], stepContext, true);
+                            if (continueOnError !== 'true' && continueOnError !== true) {
+                                jobFailed = true;
+                                break;
+                            } else {
+                                this.log(`    ⚠️ Continuing on error...`, 'warning');
+                                jobContext.steps[stepId].conclusion = 'success';
+                            }
+                        }
+                    }
+
+                    const status = jobFailed ? 'failure' : 'success';
+                    jobResults.set(job.id, { status });
+                    this.log(`⏹️ Job '${job.id}' completed with status: ${status}`, jobFailed ? 'error' : 'success');
+                };
+
+                // Kick off all jobs (Promise.all handles concurrency, inside executeJob handles dependencies)
+                for (const job of jobs) {
+                    jobPromises.set(job.id, executeJob(job));
+                }
+
+                await Promise.all(jobPromises.values());
+                this.log(`✅ [${workflow.name}] Run finished.`, 'success');
+            }
+
+            startCronSchedules() {
+                this.activeIntervals.forEach(handle => scheduler.clearTimeoutOrInterval(handle));
+                this.activeIntervals =[];
+
+                this.workflows.forEach(wf => {
+                    const schedules = wf.template.events?.schedule ||[];
+                    schedules.forEach(s => {
+                        try {
+                            const cron = parseCronExpression(s.cron);
+                            this.log(`⏰ [${wf.name}] Active cron: ${s.cron} (Next: ${cron.getNextDate().toLocaleTimeString()})`, 'warning');
+                            const handle = scheduler.setInterval(cron, () => {
+                                this.triggerEvent('schedule', { cron: s.cron });
+                            });
+                            this.activeIntervals.push(handle);
+                        } catch(e) {
+                            this.log(`Failed to parse cron '${s.cron}': ${e.message}`, 'error');
+                        }
+                    });
+                });
+            }
+        }
+
+        // =====================================================================
+        // INTEGRATION & UI
+        // =====================================================================
+
+        // 1. Setup Virtual File System with a complex workflow
+        const workspace = {
+            '/.github/workflows/complex.yaml': `
+name: Build and Deploy
+on:
+  push:
+    paths:
+      - 'src/**'
+  schedule:
+    - cron: '*/2 * * * *'
+
+env:
+  GLOBAL_VAR: "Hello from Global"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lint Code
+        run: echo "Linting \${{ github.sha }}..."
+  
+  build:
+    needs: [lint]
+    runs-on: ubuntu-latest
+    env:
+      BUILD_MODE: "production"
+    steps:
+      - name: Compile
+        run: |
+          echo "\${{ env.GLOBAL_VAR }}"
+          echo "Building in \${{ env.BUILD_MODE }}"
+      
+      - name: Failing Step with Continue
+        continue-on-error: true
+        run: throw_error "Simulated error here!"
+        
+      - name: Dynamic Check
+        if: "\${{ env.BUILD_MODE == 'production' }}"
+        run: echo "Production specific steps executed!"
+`,
+            '/src/index.js': 'console.log("hello world");',
+            '/README.md': '# Project'
+        };
+        
+        vol.mkdirSync('/.github', { recursive: true });
+        vol.mkdirSync('/.github/workflows', { recursive: true });
+        vol.fromJSON(workspace);
+
+        // 2. Custom Shell Implementation
+        async function myFakeShell(script, context, fs) {
+            // Simulate delay
+            await new Promise(resolve => setTimeout(resolve, 300));
+            
+            if (script.includes('throw_error')) {
+                throw new Error("Command failed: " + script);
+            }
+            console.log(script)
+            // Return fake stdout
+            return script.split('\n').map(line => `[out] ${line.trim()}`).join(' ');
+        }
+
+        // 3. UI Logger
+        const logContainer = document.getElementById('log-output');
+        function addLog(msg, type = 'default') {
+            const colors = {
+                info: 'text-blue-400',
+                success: 'text-green-400 font-bold',
+                error: 'text-red-500 font-bold',
+                warning: 'text-amber-400',
+                cmd: 'text-indigo-300 font-semibold',
+                dim: 'text-slate-500',
+                default: 'text-slate-300'
+            };
+            const div = document.createElement('div');
+            div.className = `py-0.5 ${colors[type] || colors.default}`;
+            div.innerText = msg;
+            logContainer.appendChild(div);
+            logContainer.scrollTop = logContainer.scrollHeight;
+        }
+
+        // 4. Initialization
+        async function start() {
+            const engine = new AdvancedWorkflowRunner({
+                fs: vol,
+                shell: myFakeShell,
+                log: addLog
+            });
+
+            await engine.loadWorkflows();
+
+            document.getElementById('btn-readme').onclick = () => {
+                engine.triggerEvent('push', { 
+                    commits: [{ added: [], modified:['README.md'] }] 
+                });
+            };
+
+            document.getElementById('btn-src').onclick = () => {
+                engine.triggerEvent('push', { 
+                    commits: [{ added: [], modified: ['src/index.js'] }] 
+                });
+            };
+
+            document.getElementById('btn-cron').onclick = (e) => {
+                engine.startCronSchedules();
+                e.target.innerText = "⚡ Scheduler Active (Running...)";
+                e.target.classList.remove('bg-amber-600', 'hover:bg-amber-500');
+                e.target.classList.add('bg-green-600', 'hover:bg-green-500');
+            };
+        }
+
+        start();
+    </script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen p-8">
+    <div class="max-w-5xl mx-auto">
+        <header class="mb-8 border-b border-slate-700 pb-4">
+            <h1 class="text-3xl font-bold text-white flex items-center gap-2">
+                <svg class="w-8 h-8" fill="currentColor" viewBox="0 0 24 24"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
+                Advanced Workflow Engine
+            </h1>
+            <p class="text-slate-400 mt-2">Features: Expression Contexts, DAG Job Dependencies, Environments, Shell Abstraction.</p>
+        </header>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-6">
+            <div class="space-y-4 md:col-span-1">
+                <div class="bg-slate-800 p-4 rounded-lg border border-slate-700 shadow-md">
+                    <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3 border-b border-slate-700 pb-2">Virtual File System</h3>
+                    <ul class="text-sm font-mono space-y-1.5">
+                        <li class="flex items-center gap-2"><span class="text-yellow-500">📁</span> .github/workflows/</li>
+                        <li class="pl-6 text-indigo-300">📄 complex.yaml</li>
+                        <li class="flex items-center gap-2"><span class="text-yellow-500">📁</span> src/</li>
+                        <li class="pl-6 text-indigo-300">📄 index.js</li>
+                        <li class="flex items-center gap-2 text-indigo-300">📄 README.md</li>
+                    </ul>
+                </div>
+
+                <div class="bg-slate-800 p-4 rounded-lg border border-slate-700 shadow-md">
+                    <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3 border-b border-slate-700 pb-2">Triggers</h3>
+                    <div class="flex flex-col gap-3">
+                        <button id="btn-readme" class="bg-slate-700 hover:bg-slate-600 transition px-3 py-2 rounded text-sm text-left shadow flex gap-2">
+                            <span>📝</span> <span>Push README.md<br/><span class="text-xs text-slate-400">(Will skip due to path match)</span></span>
+                        </button>
+                        <button id="btn-src" class="bg-indigo-600 hover:bg-indigo-500 transition px-3 py-2 rounded text-sm text-left font-semibold shadow flex gap-2">
+                            <span>💻</span> <span>Push src/index.js<br/><span class="text-xs text-indigo-200">(Will trigger execution)</span></span>
+                        </button>
+                        <button id="btn-cron" class="bg-amber-600 hover:bg-amber-500 transition px-3 py-2 rounded text-sm text-left font-semibold shadow flex gap-2">
+                            <span>🕒</span> <span>Start Cron Scheduler<br/><span class="text-xs text-amber-200">Wait for even minute</span></span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="md:col-span-3">
+                <div class="bg-black rounded-lg border border-slate-700 shadow-xl overflow-hidden flex flex-col h-[650px]">
+                    <div class="bg-slate-800 px-4 py-2 text-xs font-mono text-slate-400 flex justify-between border-b border-slate-900">
+                        <span>Terminal Output</span>
+                        <span class="flex gap-2 items-center">
+                            <span class="w-3 h-3 rounded-full bg-red-500 shadow-[0_0_5px_#ef4444]"></span>
+                            <span class="w-3 h-3 rounded-full bg-yellow-500 shadow-[0_0_5px_#eab308]"></span>
+                            <span class="w-3 h-3 rounded-full bg-green-500 shadow-[0_0_5px_#22c55e]"></span>
+                        </span>
+                    </div>
+                    <div id="log-output" class="p-4 font-mono text-sm leading-relaxed overflow-y-auto flex-1 scrollbar-hide bg-[rgba(10,15,20,0.9)] whitespace-pre-wrap break-all">
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
